@@ -1,1 +1,139 @@
-"""Placeholder for future entry and exit counting functionality."""
+"""Entry and exit counting for tracks crossing a configurable virtual line."""
+
+from collections.abc import Iterable
+from typing import Literal
+
+from tracking import TrackedPerson
+
+
+CrossingDirection = Literal["positive", "negative"]
+
+
+class LineCounter:
+    """Count track crossings of a line, using its oriented positive side.
+
+    With a left-to-right horizontal line, the positive side is below the line.
+    Therefore the default positive-direction entry counts downward crossings.
+    """
+
+    def __init__(
+        self,
+        line_start: tuple[float, float],
+        line_end: tuple[float, float],
+        entry_direction: CrossingDirection = "positive",
+        deadband: float = 5.0,
+    ) -> None:
+        if line_start == line_end:
+            raise ValueError("line_start and line_end must be different points.")
+        if entry_direction not in ("positive", "negative"):
+            raise ValueError("entry_direction must be 'positive' or 'negative'.")
+        if deadband < 0:
+            raise ValueError("deadband cannot be negative.")
+
+        self.line_start = (float(line_start[0]), float(line_start[1]))
+        self.line_end = (float(line_end[0]), float(line_end[1]))
+        self.entry_direction = entry_direction
+        self.deadband = float(deadband)
+        self.reset()
+
+    @property
+    def total_in(self) -> int:
+        return self._total_in
+
+    @property
+    def total_out(self) -> int:
+        return self._total_out
+
+    @property
+    def current_occupancy(self) -> int:
+        return max(0, self._total_in - self._total_out)
+
+    def update(self, tracks: Iterable[TrackedPerson]) -> dict[str, int]:
+        """Update crossing history and return the current occupancy statistics."""
+        for track in tracks:
+            center = (float(track.center[0]), float(track.center[1]))
+            side = self._stable_side(center)
+            if side == 0:
+                continue
+
+            previous_side = self._last_stable_side.get(track.track_id)
+            if previous_side is None:
+                self._last_stable_side[track.track_id] = side
+                self._last_stable_position[track.track_id] = center
+                continue
+            if previous_side == side:
+                self._last_stable_position[track.track_id] = center
+                continue
+
+            previous_position = self._last_stable_position[track.track_id]
+            if self._segments_intersect(
+                previous_position, center, self.line_start, self.line_end
+            ):
+                crossed_in_entry_direction = (
+                    side == 1 if self.entry_direction == "positive" else side == -1
+                )
+                if crossed_in_entry_direction:
+                    self._total_in += 1
+                else:
+                    self._total_out += 1
+            self._last_stable_side[track.track_id] = side
+            self._last_stable_position[track.track_id] = center
+
+        return self.statistics()
+
+    def statistics(self) -> dict[str, int]:
+        return {
+            "total_in": self.total_in,
+            "total_out": self.total_out,
+            "current_occupancy": self.current_occupancy,
+        }
+
+    def reset(self) -> None:
+        """Clear counts and per-track crossing history for a new video."""
+        self._total_in = 0
+        self._total_out = 0
+        self._last_stable_side: dict[int, int] = {}
+        self._last_stable_position: dict[int, tuple[float, float]] = {}
+
+    def _stable_side(self, point: tuple[float, float]) -> int:
+        x1, y1 = self.line_start
+        x2, y2 = self.line_end
+        px, py = float(point[0]), float(point[1])
+        line_length = ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5
+        signed_distance = ((x2 - x1) * (py - y1) - (y2 - y1) * (px - x1))
+        signed_distance /= line_length
+
+        if signed_distance > self.deadband:
+            return 1
+        if signed_distance < -self.deadband:
+            return -1
+        return 0
+
+    @staticmethod
+    def _segments_intersect(
+        movement_start: tuple[float, float],
+        movement_end: tuple[float, float],
+        line_start: tuple[float, float],
+        line_end: tuple[float, float],
+    ) -> bool:
+        ax, ay = movement_start
+        bx, by = movement_end
+        cx, cy = line_start
+        dx, dy = line_end
+        movement = (bx - ax, by - ay)
+        line = (dx - cx, dy - cy)
+        denominator = movement[0] * line[1] - movement[1] * line[0]
+        if denominator == 0:
+            return False
+
+        offset = (cx - ax, cy - ay)
+        movement_fraction = (
+            offset[0] * line[1] - offset[1] * line[0]
+        ) / denominator
+        line_fraction = (
+            offset[0] * movement[1] - offset[1] * movement[0]
+        ) / denominator
+        return (
+            0.0 <= movement_fraction <= 1.0
+            and 0.0 <= line_fraction <= 1.0
+        )

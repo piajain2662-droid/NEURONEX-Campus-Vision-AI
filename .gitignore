@@ -1,0 +1,36 @@
+# Python environments and generated files
+.venv/
+venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+
+# Local environment and logs
+.env
+*.log
+
+# YOLO model weights
+yolov8n.pt
+*.pt
+*.onnx
+*.engine
+
+# Local and temporary video files
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.webm
+temp/
+tmp/
+runs/
+
+# Local SQLite data
+data/*.db
+data/*.sqlite3
+
+# Streamlit local secrets
+.streamlit/secrets.toml
+
+# macOS metadata
+.DS_Store

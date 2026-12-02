@@ -1,0 +1,6 @@
+streamlit>=1.37
+ultralytics>=8.2
+opencv-python>=4.8
+numpy
+pandas
+plotly

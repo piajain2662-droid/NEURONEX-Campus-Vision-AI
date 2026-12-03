@@ -1,34 +1,22 @@
 
 class CrossCameraDeduplicator:
     def __init__(self):
-        # Stores camera-specific IDs and their global IDs
         self.identity_map = {}
 
     def register_match(self, camera_id, track_id, global_id):
-        """
-        Connect a camera-specific track ID
-        to a common global person ID.
-        """
+        """Register an explicit, externally verified camera-track association."""
         key = (camera_id, track_id)
+        existing_global_id = self.identity_map.get(key)
+        if existing_global_id is not None and existing_global_id != global_id:
+            raise ValueError("A camera track cannot be reassigned to another global ID.")
         self.identity_map[key] = global_id
 
     def get_global_id(self, camera_id, track_id):
-        """
-        Return the global ID if a match exists.
-        Otherwise create a camera-specific ID.
-        """
-        key = (camera_id, track_id)
-
-        if key in self.identity_map:
-            return self.identity_map[key]
-
-        return f"{camera_id}_{track_id}"
+        """Return a global ID only when an explicit association is registered."""
+        return self.identity_map.get((camera_id, track_id))
 
     def is_duplicate(self, camera_id, track_id, global_id):
-        """
-        Check whether this observation is
-        already associated with a global person.
-        """
+        """Check or register an explicit global identity for this camera track."""
         key = (camera_id, track_id)
 
         if key in self.identity_map:

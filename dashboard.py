@@ -10,6 +10,7 @@ from __future__ import annotations
 import html
 import json
 import sys
+from datetime import time
 from pathlib import Path
 
 import pandas as pd
@@ -208,7 +209,7 @@ def module_flags() -> dict[str, bool]:
     return {
         "detection": hasattr(detection, "PersonDetector"),
         "tracking": hasattr(tracking, "PersonTracker"),
-        "counting": hasattr(counting, "OccupancyCounter"),
+        "counting": hasattr(counting, "LineCounter"),
     }
 
 
@@ -254,6 +255,20 @@ def render_sidebar() -> tuple[str, object, bool]:
             )
             st.caption("This selects a saved configuration. It does not open a camera feed.")
 
+        selected_camera_id = st.session_state.get("selected_camera_id")
+        if st.session_state.get("confidence_profile_id") != selected_camera_id:
+            camera_config = (
+                database.get_camera_configuration(selected_camera_id)
+                if selected_camera_id
+                else None
+            )
+            st.session_state.confidence = (
+                camera_config["confidence"]
+                if camera_config
+                else DEFAULT_CONFIDENCE
+            )
+            st.session_state.confidence_profile_id = selected_camera_id
+
         st.divider()
         st.markdown("**Detection**")
         st.slider(
@@ -262,7 +277,10 @@ def render_sidebar() -> tuple[str, object, bool]:
             max_value=CONFIDENCE_MAX,
             step=CONFIDENCE_STEP,
             key="confidence",
-            help="Person detections below this confidence are ignored. The model uses YOLO class 0.",
+            help=(
+                "Defaults to the selected camera's saved threshold. Changes here apply "
+                "to this processing session. The model uses YOLO person class 0."
+            ),
         )
 
         st.divider()
@@ -359,9 +377,13 @@ def render_overview() -> None:
                 else "Tracking: waiting for PersonTracker in tracking.py"
             )
             st.write(
-                "Counting: OccupancyCounter is available"
+                "Counting: LineCounter is available"
                 if flags["counting"]
-                else "Counting: waiting for OccupancyCounter in counting.py"
+                else "Counting: waiting for LineCounter in counting.py"
+            )
+            st.write(
+                "Cross-camera association: explicit manual matches only; not connected "
+                "to uploaded-video processing"
             )
             st.write(f"Database: {database.connection_status()['detail']}")
 
@@ -377,9 +399,10 @@ def render_overview() -> None:
             "or add cameras under Camera Management."
         )
     else:
+        last_active = camera.get("last_active") or "Not available"
         st.caption(
             f"Selected configuration: {camera['camera_id']} · {camera['name']} · {camera['location']}. "
-            f"Status: {camera['status']}. Last active: {camera['last_active']}."
+            f"Status: {camera['status']}. Last active: {last_active}."
         )
 
 
@@ -419,49 +442,143 @@ def render_live_context() -> None:
 
 
 def render_analytics() -> None:
-    """Show measured charts when history exists, otherwise a labelled demo."""
+    """Show filtered analytics computed only from stored occupancy events."""
     st.header("Analytics")
     st.caption("Occupancy trends, entry and exit flow, peak times, and camera distribution.")
-    status = database.connection_status()
-    history = database.fetch_occupancy_history()
+    try:
+        history = reports.filter_occupancy_history(
+            database.get_occupancy_history()
+        )
+    except ValueError as error:
+        st.error(f"Stored occupancy history could not be read: {error}")
+        return
 
     if history.empty:
         st.info(
-            f"{status['detail']} Charts on this page stay empty until counting results "
-            "are stored. Demo charts, when enabled, are a separate preview and are not "
-            "mixed with detection results."
+            "No occupancy data available yet. Upload a video and process it to generate analytics."
         )
-    else:
-        st.subheader("Campus records")
-        _render_measured_analytics(history)
-        st.caption("Demo charts stay hidden once measured records are available.")
+        st.caption(
+            "Select a saved camera profile with a zone, door, and counting line before processing; "
+            "person detections alone do not produce occupancy records."
+        )
         return
 
-    if not st.session_state.show_demo_charts:
-        st.caption("The demo preview is turned off. Enable it under Settings if you want sample charts.")
-        return
+    date_values = history["timestamp"].dt.date
+    min_date = date_values.min()
+    max_date = date_values.max()
+    zone_names = {zone["zone_id"]: zone["name"] for zone in database.list_zones()}
+    camera_options = sorted(history["camera_id"].dropna().astype(str).unique())
+    zone_options = sorted(history["zone_id"].dropna().astype(str).unique())
 
-    st.warning(
-        "DEMO DATA. The date 1 April 2026 and every number in this section are fictional. "
-        "They are not this session's YOLO counts and they are not campus measurements."
+    door_options = sorted(history["door_id"].dropna().astype(str).unique())
+    session_options = (
+        sorted(history["session_id"].dropna().astype(str).unique())
+        if "session_id" in history.columns
+        else []
     )
-    figures = visualization.demo_figures()
-    for figure in figures.values():
-        if figure.layout.meta.get("data_source") != visualization.DEMO_SOURCE:
-            st.error("A demo chart was not labelled. It was not displayed.")
-            return
+    filter_columns = st.columns(6)
+    with filter_columns[0]:
+        selected_dates = st.date_input(
+            "Date range (UTC)",
+            value=(min_date, max_date),
+            key="analytics_date_range",
+        )
+    with filter_columns[1]:
+        time_period = st.selectbox(
+            "Time period (UTC)",
+            [
+                "All day",
+                "00:00-06:00",
+                "06:00-12:00",
+                "12:00-18:00",
+                "18:00-24:00",
+            ],
+            key="analytics_time_period",
+        )
+    with filter_columns[2]:
+        selected_cameras = st.multiselect(
+            "Camera",
+            camera_options,
+            default=camera_options,
+            format_func=lambda camera_id: (
+                f"{camera_id} · "
+                f"{history.loc[history['camera_id'] == camera_id, 'camera_name'].dropna().iloc[0]}"
+                if not history.loc[
+                    history["camera_id"] == camera_id, "camera_name"
+                ].dropna().empty
+                else camera_id
+            ),
+            key="analytics_cameras",
+        )
+    with filter_columns[3]:
+        selected_zones = st.multiselect(
+            "Zone",
+            zone_options,
+            default=zone_options,
+            format_func=lambda zone_id: (
+                f"{zone_id} · {zone_names[zone_id]}"
+                if zone_id in zone_names
+                else zone_id
+            ),
+            key="analytics_zones",
+        )
+    with filter_columns[4]:
+        selected_doors = st.multiselect(
+            "Door",
+            door_options,
+            default=door_options,
+            key="analytics_doors",
+        )
+    with filter_columns[5]:
+        selected_sessions = (
+            st.multiselect(
+                "Processing session",
+                session_options,
+                default=session_options,
+                key="analytics_sessions",
+            )
+            if session_options
+            else []
+        )
 
-    summary = reports.summarize_history(visualization.demo_occupancy_frame().drop(columns=["data_source"]))
-    # The demo frame is refused if data_source remains. The dropped copy is still
-    # fictional, so it is shown only inside this labelled section and never exported.
-    _render_peak_block(summary, demo=True)
-    left, right = st.columns(2)
-    with left:
-        st.plotly_chart(figures["occupancy"], use_container_width=True)
-        st.plotly_chart(figures["hourly"], use_container_width=True)
-    with right:
-        st.plotly_chart(figures["flow"], use_container_width=True)
-        st.plotly_chart(figures["cameras"], use_container_width=True)
+    if isinstance(selected_dates, (tuple, list)):
+        start_date = selected_dates[0] if selected_dates else None
+        end_date = selected_dates[-1] if selected_dates else None
+    else:
+        start_date = end_date = selected_dates
+
+    time_ranges = {
+        "All day": (None, None),
+        "00:00-06:00": (time(0), time(6)),
+        "06:00-12:00": (time(6), time(12)),
+        "12:00-18:00": (time(12), time(18)),
+        "18:00-24:00": (time(18), None),
+    }
+    start_time, end_time = time_ranges[time_period]
+    filtered_history = reports.filter_occupancy_history(
+        history,
+        start_date=start_date,
+        end_date=end_date,
+        start_time=start_time,
+        end_time=end_time,
+        camera_ids=selected_cameras,
+        zone_ids=selected_zones,
+        door_ids=selected_doors,
+        session_ids=selected_sessions,
+    )
+    st.caption(
+        "Event timestamps are UTC processing times, not inferred recording times. YOLO detections "
+        "are not unique-person counts. Occupancy is shown as per-camera observations; cameras are "
+        "not summed because cross-camera deduplication is not connected. Unknown, inconsistent, "
+        "or legacy-unverified occupancy readings are excluded from occupancy statistics, but "
+        "their entry/exit events remain."
+    )
+    if filtered_history.empty:
+        st.info("No occupancy records match the selected filters.")
+        return
+
+    st.subheader("Measured occupancy records")
+    _render_measured_analytics(filtered_history)
 
 
 def _render_measured_analytics(history: pd.DataFrame) -> None:
@@ -470,15 +587,21 @@ def _render_measured_analytics(history: pd.DataFrame) -> None:
         summary = reports.summarize_history(history)
         daily = reports.build_daily_summary(history)
         cameras = reports.build_camera_statistics(history)
+        zones = reports.build_zone_statistics(history)
+        doors = reports.build_door_statistics(history)
     except ValueError as error:
         st.error(f"Measured history could not be charted: {error}")
         return
 
-    _render_peak_block(summary, demo=False)
+    _render_peak_block(summary)
     left, right = st.columns(2)
     with left:
-        st.plotly_chart(figures["occupancy"], use_container_width=True)
-        st.plotly_chart(figures["hourly"], use_container_width=True)
+        if "occupancy" in figures:
+            st.plotly_chart(figures["occupancy"], use_container_width=True)
+        else:
+            st.info("No calibrated, consistent occupancy readings are available to chart.")
+        if "hourly" in figures:
+            st.plotly_chart(figures["hourly"], use_container_width=True)
     with right:
         if "flow" in figures:
             st.plotly_chart(figures["flow"], use_container_width=True)
@@ -487,7 +610,7 @@ def _render_measured_analytics(history: pd.DataFrame) -> None:
         if "cameras" in figures:
             st.plotly_chart(figures["cameras"], use_container_width=True)
         else:
-            st.info("Camera names are not in the history table yet.")
+            st.info("No calibrated camera occupancy readings are available.")
 
     if daily is not None:
         st.markdown("**Daily occupancy summary**")
@@ -495,19 +618,48 @@ def _render_measured_analytics(history: pd.DataFrame) -> None:
     if cameras is not None:
         st.markdown("**Camera-wise statistics**")
         st.dataframe(cameras, use_container_width=True, hide_index=True)
+    if zones is not None:
+        st.markdown("**Zone-wise observed statistics**")
+        st.caption(
+            "Occupancy values are camera observations within each zone, not a deduplicated "
+            "zone headcount."
+        )
+        st.dataframe(zones, use_container_width=True, hide_index=True)
+    if doors is not None:
+        st.markdown("**Door-wise entry and exit statistics**")
+        st.dataframe(doors, use_container_width=True, hide_index=True)
 
 
-def _render_peak_block(summary: dict | None, *, demo: bool) -> None:
+def _render_peak_block(summary: dict | None) -> None:
     if summary is None:
         st.info("Peak occupancy is unavailable until history contains rows.")
         return
-    heading = "Peak occupancy (DEMO DATA)" if demo else "Peak occupancy"
-    st.markdown(f"**{heading}**")
     render_kpi_row(
         [
-            ("MAXIMUM OCCUPANCY", str(summary["peak_occupancy"]), "Highest people-present value in this series"),
-            ("TIME OF PEAK", summary["peak_time"], "Timestamp of that maximum"),
-            ("AVERAGE OCCUPANCY", str(summary["average_occupancy"]), "Average people present across the series"),
+            (
+                "PEAK OBSERVED CAMERA OCCUPANCY",
+                format_count(summary["peak_occupancy"]),
+                (
+                    f"Observed at {summary['peak_time']} UTC"
+                    if summary["peak_time"]
+                    else "No calibrated, consistent reading"
+                ),
+            ),
+            (
+                "AVERAGE CAMERA READING",
+                format_count(summary["average_occupancy"]),
+                summary["occupancy_scope"],
+            ),
+            (
+                "TOTAL ENTRIES",
+                format_count(summary["total_entries"]),
+                "Observed line-crossing events",
+            ),
+            (
+                "TOTAL EXITS",
+                format_count(summary["total_exits"]),
+                "Observed line-crossing events",
+            ),
         ]
     )
     st.write("")
@@ -588,14 +740,15 @@ def _camera_form_fields(
 
     st.caption(
         "Counting-line coordinates are normalized to the video frame: (0, 0) is top-left "
-        "and (1, 1) is bottom-right. A and B label the configured line endpoints."
+        "and (1, 1) is bottom-right. Start and End orient the line; the saved direction "
+        "determines which side-to-side crossing is an entry."
     )
     coordinate_columns = st.columns(4)
     coordinates = {}
     for column, coordinate, label in zip(
         coordinate_columns,
         ("x1", "y1", "x2", "y2"),
-        ("A · X", "A · Y", "B · X", "B · Y"),
+        ("Start · X", "Start · Y", "End · X", "End · Y"),
     ):
         with column:
             coordinates[coordinate] = st.number_input(
@@ -616,6 +769,12 @@ def _camera_form_fields(
             index=database.DIRECTION_OPTIONS.index(
                 current.get("entry_direction", database.DIRECTION_OPTIONS[0])
             ),
+            format_func=lambda value: (
+                "Negative side to positive side"
+                if value == "A to B"
+                else "Positive side to negative side"
+            ),
+            help="Crossing direction is defined across the oriented line, from its start to end.",
             key=f"{key_prefix}_entry_direction",
         )
     with direction_columns[1]:
@@ -625,6 +784,12 @@ def _camera_form_fields(
             index=database.DIRECTION_OPTIONS.index(
                 current.get("exit_direction", database.DIRECTION_OPTIONS[1])
             ),
+            format_func=lambda value: (
+                "Negative side to positive side"
+                if value == "A to B"
+                else "Positive side to negative side"
+            ),
+            help="Exit direction must be opposite to entry direction.",
             key=f"{key_prefix}_exit_direction",
         )
 
@@ -798,6 +963,7 @@ def render_cameras() -> None:
             st.session_state.camera_management_notice = (
                 f"Saved changes to {updated_camera['camera_id']}."
             )
+            st.session_state.confidence_profile_id = None
             st.rerun()
 
     st.caption(
@@ -836,25 +1002,18 @@ def _download_report(label: str, frame: pd.DataFrame | None, file_name: str) -> 
 def render_reports() -> None:
     """Show occupancy reports when history exists, and explain when it does not."""
     st.header("Reports")
-    st.caption("Daily occupancy, flow totals, and camera statistics from stored history.")
-    status = database.connection_status()
-    history = database.fetch_occupancy_history()
+    st.caption(
+        "Measured entry/exit events and per-camera occupancy observations from SQLite."
+    )
+    history = database.get_occupancy_history()
 
     if history.empty:
         st.info(
-            "Reports need database integration. "
-            f"{status['detail']} "
-            "This page will not generate sample occupancy numbers. "
-            "YOLO frame detections from Live Monitoring are not unique-person counts, "
-            "so they are not exported as an occupancy report."
+            "No occupancy data available yet. Upload a video and process it to generate analytics."
         )
-        st.markdown("**What a connected report will include**")
-        st.markdown(
-            "- Daily occupancy summary\n"
-            "- Total entries and total exits\n"
-            "- Peak occupancy and average occupancy\n"
-            "- Camera-wise statistics\n"
-            "- CSV download of those measured tables"
+        st.caption(
+            "Counting records require a selected saved camera profile with a configured zone, "
+            "door, and counting line."
         )
         return
 
@@ -862,6 +1021,8 @@ def render_reports() -> None:
         summary = reports.summarize_history(history)
         daily = reports.build_daily_summary(history)
         cameras = reports.build_camera_statistics(history)
+        zones = reports.build_zone_statistics(history)
+        doors = reports.build_door_statistics(history)
     except ValueError as error:
         st.error(f"The stored history could not be reported: {error}")
         return
@@ -872,10 +1033,30 @@ def render_reports() -> None:
 
     render_kpi_row(
         [
-            ("TOTAL ENTRIES", format_count(summary["total_entries"]), "Sum of interval entries in the stored history"),
-            ("TOTAL EXITS", format_count(summary["total_exits"]), "Sum of interval exits in the stored history"),
-            ("PEAK OCCUPANCY", str(summary["peak_occupancy"]), summary["peak_time"]),
-            ("AVERAGE OCCUPANCY", str(summary["average_occupancy"]), "Average people present across stored timestamps"),
+            (
+                "TOTAL ENTRIES",
+                format_count(summary["total_entries"]),
+                "Observed camera crossings; not cross-deduplicated",
+            ),
+            (
+                "TOTAL EXITS",
+                format_count(summary["total_exits"]),
+                "Observed camera crossings; not cross-deduplicated",
+            ),
+            (
+                "PEAK OBSERVED CAMERA OCCUPANCY",
+                format_count(summary["peak_occupancy"]),
+                (
+                    f"Observed at {summary['peak_time']} UTC"
+                    if summary["peak_time"]
+                    else "No calibrated, consistent reading"
+                ),
+            ),
+            (
+                "AVERAGE CAMERA READING",
+                format_count(summary["average_occupancy"]),
+                summary["occupancy_scope"],
+            ),
         ]
     )
     st.write("")
@@ -886,6 +1067,20 @@ def render_reports() -> None:
     st.markdown("**Camera-wise statistics**")
     st.dataframe(cameras, use_container_width=True, hide_index=True)
     _download_report("Download camera statistics CSV", cameras, "neuronex_camera_statistics.csv")
+
+    if zones is not None:
+        st.markdown("**Zone-wise observed statistics**")
+        st.caption(
+            "Occupancy values are camera observations within each zone; no cross-camera "
+            "deduplication is applied."
+        )
+        st.dataframe(zones, use_container_width=True, hide_index=True)
+        _download_report("Download zone statistics CSV", zones, "neuronex_zone_statistics.csv")
+
+    if doors is not None:
+        st.markdown("**Door-wise entry and exit statistics**")
+        st.dataframe(doors, use_container_width=True, hide_index=True)
+        _download_report("Download door statistics CSV", doors, "neuronex_door_statistics.csv")
 
     st.markdown("**Stored history**")
     st.dataframe(history, use_container_width=True, hide_index=True)
@@ -942,11 +1137,6 @@ def render_settings() -> None:
     )
 
     st.subheader("Dashboard preferences")
-    st.checkbox(
-        "Show demo analytics when no database history exists",
-        key="show_demo_charts",
-        help="Demo charts are labelled DEMO DATA and are hidden as soon as real history exists.",
-    )
     st.caption("Theme: dark. Colours are set for this dashboard and are not switched at runtime.")
 
     st.subheader("Application information")
@@ -959,7 +1149,7 @@ def render_settings() -> None:
         f"- Plotly: `{_package_version('plotly')}`\n"
         "- Dashboard owner: frontend, visualization, and integration\n"
         "- AI modules: `detection.py`, `tracking.py`, and `counting.py`\n"
-        "- Integration notes: `INTEGRATION_CONTRACT.md`"
+        "- Cross-camera helpers: explicit-match utilities in `cross_camera/`; not wired into uploaded-video processing"
     )
 
 

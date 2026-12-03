@@ -1,9 +1,11 @@
 import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
 import database
+import pandas as pd
 
 
 class CameraDatabaseTests(unittest.TestCase):
@@ -108,6 +110,8 @@ class CameraDatabaseTests(unittest.TestCase):
             "entries": 3,
             "exits": 1,
             "current_occupancy": 2,
+            "total_in": 3,
+            "total_out": 1,
         }
 
         database.save_occupancy_record(record)
@@ -121,7 +125,139 @@ class CameraDatabaseTests(unittest.TestCase):
         self.assertEqual(3, saved["entries"])
         self.assertEqual(1, saved["exits"])
         self.assertEqual(2, saved["occupancy"])
+        self.assertEqual(2, saved["current_occupancy"])
+        self.assertEqual(3, saved["total_in"])
+        self.assertEqual(1, saved["total_out"])
+        self.assertEqual("valid", saved["occupancy_status"])
         self.assertTrue(saved["timestamp"].endswith("+00:00"))
+
+    def test_unknown_and_inconsistent_occupancy_are_explicit_and_video_frames_idempotent(self):
+        unknown_record = {
+            "camera_id": "CAM-0001",
+            "zone_id": "ZONE-0001",
+            "door_id": "DOOR-A1",
+            "entries": 1,
+            "exits": 0,
+            "timestamp": "2026-03-01T12:00:00Z",
+            "current_occupancy": None,
+            "occupancy_status": "unknown",
+            "total_in": 1,
+            "total_out": 0,
+            "source_signature": "video-sha256",
+            "source_frame": 15,
+        }
+
+        self.assertTrue(database.save_occupancy_record(unknown_record))
+        replay = {**unknown_record, "timestamp": "2026-03-02T12:00:00Z"}
+        self.assertFalse(database.save_occupancy_record(replay))
+
+        inconsistent_record = {
+            **unknown_record,
+            "entries": 0,
+            "exits": 1,
+            "timestamp": "2026-03-03T12:00:00Z",
+            "current_occupancy": -1,
+            "occupancy_status": "inconsistent",
+            "total_in": 0,
+            "total_out": 1,
+            "source_frame": 16,
+        }
+        self.assertTrue(database.save_occupancy_record(inconsistent_record))
+
+        history = database.fetch_occupancy_history()
+        self.assertEqual(2, len(history))
+        self.assertTrue(pd.isna(history.iloc[0]["occupancy"]))
+        self.assertEqual("unknown", history.iloc[0]["occupancy_status"])
+        self.assertEqual(-1, history.iloc[1]["occupancy"])
+        self.assertEqual("inconsistent", history.iloc[1]["occupancy_status"])
+
+    def test_replay_conflict_is_reported_instead_of_silently_overwriting(self):
+        record = {
+            "camera_id": "CAM-0001",
+            "zone_id": "ZONE-0001",
+            "door_id": "DOOR-A1",
+            "entries": 1,
+            "exits": 0,
+            "current_occupancy": 1,
+            "total_in": 1,
+            "total_out": 0,
+            "source_signature": "video-sha256",
+            "source_frame": 15,
+        }
+        database.save_occupancy_record(record)
+        with self.assertRaisesRegex(ValueError, "different counting results"):
+            database.save_occupancy_record({**record, "entries": 2, "total_in": 2})
+
+    def test_legacy_occupancy_rows_survive_additive_total_columns_migration(self):
+        database_path = Path(os.environ["NEURONEX_DB_PATH"])
+        connection = sqlite3.connect(database_path)
+        try:
+            connection.execute(
+                """
+                CREATE TABLE occupancy_events (
+                    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    camera_id TEXT NOT NULL,
+                    camera_name TEXT,
+                    zone_id TEXT NOT NULL,
+                    door_id TEXT NOT NULL,
+                    occupancy INTEGER NOT NULL,
+                    entries INTEGER NOT NULL,
+                    exits INTEGER NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO occupancy_events(
+                    timestamp, camera_id, camera_name, zone_id, door_id,
+                    occupancy, entries, exits
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "2026-03-01T10:00:00+00:00",
+                    "CAM-0001",
+                    "North Entrance",
+                    "ZONE-0001",
+                    "DOOR-A1",
+                    4,
+                    5,
+                    1,
+                ),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        history = database.fetch_occupancy_history()
+
+        self.assertEqual(1, len(history))
+        self.assertEqual(4, history.iloc[0]["current_occupancy"])
+        self.assertEqual(5, history.iloc[0]["entries"])
+        self.assertEqual(1, history.iloc[0]["exits"])
+        self.assertTrue(pd.isna(history.iloc[0]["total_in"]))
+        self.assertTrue(pd.isna(history.iloc[0]["total_out"]))
+        self.assertEqual("unverified", history.iloc[0]["occupancy_status"])
+
+        database.save_occupancy_record(
+            {
+                "camera_id": "CAM-0001",
+                "zone_id": "ZONE-0001",
+                "door_id": "DOOR-A1",
+                "entries": 0,
+                "exits": 1,
+                "current_occupancy": None,
+                "occupancy_status": "unknown",
+                "source_signature": "legacy-migration-video",
+                "source_frame": 9,
+            }
+        )
+        migrated_history = database.fetch_occupancy_history()
+        self.assertEqual(2, len(migrated_history))
+        unknown = migrated_history.loc[
+            migrated_history["occupancy_status"] == "unknown"
+        ].iloc[0]
+        self.assertTrue(pd.isna(unknown["occupancy"]))
 
     def test_camera_requires_an_existing_zone_and_valid_counting_directions(self):
         payload = self.camera_payload("ZONE-MISSING")

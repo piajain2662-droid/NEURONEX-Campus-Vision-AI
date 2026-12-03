@@ -113,23 +113,56 @@ def occupancy_over_time(frame: pd.DataFrame, *, demo: bool = False) -> go.Figure
 
     data = frame.loc[:, required].copy()
     data["timestamp"] = pd.to_datetime(data["timestamp"])
-    data = data.groupby("timestamp", as_index=False)["occupancy"].sum().sort_values("timestamp")
+    data["occupancy"] = pd.to_numeric(data["occupancy"], errors="coerce")
+    data = data.dropna(subset=["occupancy"])
+    camera_column = "camera_id" if "camera_id" in frame.columns else None
+    if camera_column:
+        data[camera_column] = frame[camera_column]
+        if "camera_name" in frame.columns:
+            data["camera_name"] = frame["camera_name"]
+        keys = ["timestamp", camera_column]
+        data = data.sort_values("timestamp").groupby(keys, as_index=False).tail(1)
+    else:
+        data = (
+            data.groupby("timestamp", as_index=False)["occupancy"]
+            .last()
+            .sort_values("timestamp")
+        )
     title = "Occupancy over time"
     if demo:
         title = "Occupancy over time (DEMO DATA)"
 
     figure = go.Figure()
-    figure.add_trace(
-        go.Scatter(
-            x=data["timestamp"],
-            y=data["occupancy"],
-            mode="lines+markers",
-            name="People present",
-            line=dict(color=OCCUPANCY_COLOR, width=2),
-            marker=dict(size=6),
+    if camera_column:
+        for camera_id, camera_rows in data.groupby(camera_column, sort=True):
+            camera_name = (
+                camera_rows["camera_name"].dropna().iloc[-1]
+                if "camera_name" in camera_rows
+                and not camera_rows["camera_name"].dropna().empty
+                else camera_id
+            )
+            figure.add_trace(
+                go.Scatter(
+                    x=camera_rows["timestamp"],
+                    y=camera_rows["occupancy"],
+                    mode="lines+markers",
+                    name=f"{camera_name} · {camera_id}",
+                    line=dict(width=2),
+                    marker=dict(size=6),
+                )
+            )
+    else:
+        figure.add_trace(
+            go.Scatter(
+                x=data["timestamp"],
+                y=data["occupancy"],
+                mode="lines+markers",
+                name="People present",
+                line=dict(color=OCCUPANCY_COLOR, width=2),
+                marker=dict(size=6),
+            )
         )
-    )
-    return _apply_layout(figure, title, "Time", "Number of people", demo)
+    return _apply_layout(figure, title, "Time", "Per-camera occupancy", demo)
 
 
 def entry_exit_chart(frame: pd.DataFrame, *, demo: bool = False) -> go.Figure:
@@ -151,7 +184,7 @@ def entry_exit_chart(frame: pd.DataFrame, *, demo: bool = False) -> go.Figure:
         go.Bar(name="Exits", x=frame["period"], y=frame["exits"], marker_color=EXIT_COLOR)
     )
     figure.update_layout(barmode="group")
-    return _apply_layout(figure, title, "Period", "People", demo)
+    return _apply_layout(figure, title, "Period", "Observed crossings", demo)
 
 
 def hourly_occupancy_chart(frame: pd.DataFrame, *, demo: bool = False) -> go.Figure:
@@ -166,14 +199,26 @@ def hourly_occupancy_chart(frame: pd.DataFrame, *, demo: bool = False) -> go.Fig
         title = "Hourly occupancy (DEMO DATA)"
 
     figure = go.Figure()
-    figure.add_trace(
-        go.Bar(
-            name="Occupancy",
-            x=frame["hour"],
-            y=frame["occupancy"],
-            marker_color=HOUR_COLOR,
+    if "camera_id" in frame.columns:
+        for camera_id, camera_rows in frame.groupby("camera_id", sort=True):
+            figure.add_trace(
+                go.Bar(
+                    name=str(camera_id),
+                    x=camera_rows["hour"],
+                    y=camera_rows["occupancy"],
+                )
+            )
+    else:
+        figure.add_trace(
+            go.Bar(
+                name="Occupancy",
+                x=frame["hour"],
+                y=frame["occupancy"],
+                marker_color=HOUR_COLOR,
+            )
         )
-    )
+    if len(figure.data) > 1:
+        figure.update_layout(barmode="group")
     return _apply_layout(figure, title, "Hour", "Number of people", demo)
 
 
@@ -211,8 +256,18 @@ def _prepare_measured_history(history: pd.DataFrame) -> pd.DataFrame:
     data = history.copy()
     data["timestamp"] = pd.to_datetime(data["timestamp"], errors="coerce")
     data["occupancy"] = pd.to_numeric(data["occupancy"], errors="coerce")
-    if data["timestamp"].isna().any() or data["occupancy"].isna().any():
-        raise ValueError("Measured history has an invalid timestamp or occupancy value.")
+    if data["timestamp"].isna().any():
+        raise ValueError("Measured history has an invalid timestamp.")
+    if "occupancy_status" not in data.columns:
+        data["occupancy_status"] = data["occupancy"].map(
+            lambda value: (
+                "unknown"
+                if pd.isna(value)
+                else "inconsistent"
+                if value < 0
+                else "valid"
+            )
+        )
     return data
 
 
@@ -221,22 +276,45 @@ def charts_from_history(history: pd.DataFrame) -> dict[str, go.Figure]:
 
     Required columns: timestamp, occupancy.
     Optional columns: camera_id, camera_name, entries, exits.
-    Entries and exits are interval counts. Occupancy is the people present
-    at that timestamp. Rows that share a timestamp are added together.
+    Occupancy is drawn separately per camera; cameras are never summed into a
+    campus total because cross-camera deduplication is not wired into the app.
     """
     data = _prepare_measured_history(history)
-    figures = {
-        "occupancy": occupancy_over_time(data, demo=False),
-    }
+    figures = {}
+    occupancy_data = data.loc[
+        (data["occupancy_status"] == "valid")
+        & data["occupancy"].notna()
+        & (data["occupancy"] >= 0)
+    ].copy()
+    if not occupancy_data.empty:
+        figures["occupancy"] = occupancy_over_time(occupancy_data, demo=False)
+        occupancy_data["hour"] = occupancy_data["timestamp"].dt.strftime("%H:00")
+        grouping = ["hour"]
+        if "camera_id" in occupancy_data.columns:
+            grouping.insert(0, "camera_id")
+        hourly_grouped = (
+            occupancy_data.groupby(grouping, as_index=False)["occupancy"]
+            .mean()
+            .round(1)
+        )
+        figures["hourly"] = hourly_occupancy_chart(hourly_grouped, demo=False)
 
-    hourly = data.copy()
-    hourly["hour"] = hourly["timestamp"].dt.strftime("%H:00")
-    hourly_grouped = hourly.groupby("hour", as_index=False)["occupancy"].mean().round(1)
-    figures["hourly"] = hourly_occupancy_chart(hourly_grouped, demo=False)
-
-    if "camera_name" in data.columns:
+    if not occupancy_data.empty and "camera_name" in occupancy_data.columns:
         camera_grouped = (
-            data.groupby("camera_name", as_index=False)["occupancy"].mean().round(1)
+            occupancy_data.groupby(
+                ["camera_id", "camera_name"] if "camera_id" in occupancy_data.columns else ["camera_name"],
+                as_index=False,
+            )["occupancy"]
+            .mean()
+            .round(1)
+        )
+        camera_grouped["camera_name"] = camera_grouped.apply(
+            lambda row: (
+                f"{row['camera_name']} · {row['camera_id']}"
+                if "camera_id" in camera_grouped.columns
+                else row["camera_name"]
+            ),
+            axis=1,
         )
         figures["cameras"] = camera_occupancy_chart(camera_grouped, demo=False)
 

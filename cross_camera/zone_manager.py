@@ -49,18 +49,18 @@ class ZoneManager:
         )
 
         key = (camera_id, track_id)
-        previous = self.previous_state.get(key, False)
+        previous = self.previous_state.get(key)
 
         self.previous_state[key] = inside
 
-        if not previous and inside:
+        if previous is False and inside:
             return {
                 "event": "ENTRY",
                 "zone": zone_id,
                 "track_id": track_id
             }
 
-        elif previous and not inside:
+        elif previous is True and not inside:
             return {
                 "event": "EXIT",
                 "zone": zone_id,

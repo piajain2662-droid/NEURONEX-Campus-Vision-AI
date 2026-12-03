@@ -86,7 +86,7 @@ class PersonTracker:
                     track_id=int(tracker_id),
                     bbox=(x1, y1, x2, y2),
                     confidence=float(confidence),
-                    center=((x1 + x2) / 2.0, (y1 + y2) / 2.0),
+                    center=((x1 + x2) / 2.0, y2),
                 )
             )
         return output

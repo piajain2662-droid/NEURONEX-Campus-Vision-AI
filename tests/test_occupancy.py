@@ -27,8 +27,14 @@ class TestCrossCamera(unittest.TestCase):
             tracker.get_global_id("CAM_02", 12)
         )
 
+    def test_unmatched_tracks_have_no_global_identity(self):
+        tracker = CrossCameraDeduplicator()
+
+        self.assertIsNone(tracker.get_global_id("CAM_01", 7))
+
     def test_entry(self):
         manager = OccupancyManager()
+        manager.calibrate_zone("Library", 0)
 
         event = {
             "event": "ENTRY",
@@ -43,6 +49,7 @@ class TestCrossCamera(unittest.TestCase):
 
     def test_duplicate_entry(self):
         manager = OccupancyManager()
+        manager.calibrate_zone("Library", 0)
 
         event = {
             "event": "ENTRY",
@@ -58,6 +65,7 @@ class TestCrossCamera(unittest.TestCase):
 
     def test_exit(self):
         manager = OccupancyManager()
+        manager.calibrate_zone("Library", 0)
 
         manager.process_event(
             {"event": "ENTRY", "zone": "Library"},
@@ -102,9 +110,12 @@ class TestCrossCamera(unittest.TestCase):
 
         manager = ZoneManager(zones)
 
-        event = manager.update_position(
+        initial_observation = manager.update_position(
             "CAM_01", 7, (50, 50)
         )
+        self.assertIsNone(initial_observation)
+        manager.update_position("CAM_01", 7, (150, 150))
+        event = manager.update_position("CAM_01", 7, (50, 50))
 
         self.assertEqual(event["event"], "ENTRY")
 
@@ -123,15 +134,37 @@ class TestCrossCamera(unittest.TestCase):
 
         manager = ZoneManager(zones)
 
-        manager.update_position(
+        initial_observation = manager.update_position(
             "CAM_01", 7, (50, 50)
         )
+        self.assertIsNone(initial_observation)
 
         event = manager.update_position(
             "CAM_01", 7, (150, 150)
         )
 
         self.assertEqual(event["event"], "EXIT")
+
+    def test_unknown_identity_does_not_change_zone_occupancy(self):
+        manager = OccupancyManager()
+
+        self.assertFalse(
+            manager.process_event(
+                {"event": "ENTRY", "zone": "Library"},
+                None,
+            )
+        )
+        self.assertIsNone(manager.get_occupancy("Library"))
+
+    def test_uncalibrated_zone_keeps_occupancy_unknown_after_flow_events(self):
+        manager = OccupancyManager()
+        manager.process_event(
+            {"event": "ENTRY", "zone": "Library"},
+            "PERSON_001",
+        )
+
+        self.assertIsNone(manager.get_occupancy("Library"))
+        self.assertEqual("unknown", manager.get_statistics("Library")["occupancy_status"])
 
 
 if __name__ == "__main__":

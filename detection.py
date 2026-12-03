@@ -37,17 +37,29 @@ class PersonDetector:
         self.confidence_threshold = confidence_threshold
         self.model = YOLO(str(model_path))
 
-    def detect(self, frame: np.ndarray) -> DetectionResult:
+    def detect(
+        self,
+        frame: np.ndarray,
+        confidence_threshold: float | None = None,
+    ) -> DetectionResult:
         """Detect people in one OpenCV BGR frame."""
         if not isinstance(frame, np.ndarray):
             raise TypeError("frame must be a NumPy array.")
         if frame.ndim != 3 or frame.shape[2] != 3 or frame.size == 0:
             raise ValueError("frame must be a non-empty BGR image with 3 channels.")
 
+        threshold = (
+            self.confidence_threshold
+            if confidence_threshold is None
+            else float(confidence_threshold)
+        )
+        if not 0.0 <= threshold <= 1.0:
+            raise ValueError("confidence_threshold must be between 0 and 1.")
+
         predictions = self.model.predict(
             source=frame,
             classes=[0],
-            conf=self.confidence_threshold,
+            conf=threshold,
             verbose=False,
         )
         boxes = predictions[0].boxes
@@ -59,7 +71,7 @@ class PersonDetector:
         class_ids = boxes.cls.cpu().numpy().astype(np.int64, copy=False)
 
         person_mask = (class_ids == 0) & (
-            confidences >= self.confidence_threshold
+            confidences >= threshold
         )
         return DetectionResult(
             boxes=xyxy[person_mask],

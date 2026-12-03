@@ -1,30 +1,26 @@
 
+from datetime import datetime, timezone
+
+
 class ZoneManager:
+
     def __init__(self, zones):
-        """
-        zones format:
-        {
-            "CAM_01": {
-                "zone_id": "Library",
-                "polygon": [(0, 0), (500, 0),
-                            (500, 500), (0, 500)]
-            }
-        }
-        """
         self.zones = zones
         self.previous_state = {}
 
     def is_inside(self, point, polygon):
+        if len(polygon) < 3:
+            raise ValueError("A polygon must have at least 3 points")
+
         x, y = point
         inside = False
-
         j = len(polygon) - 1
 
         for i in range(len(polygon)):
             xi, yi = polygon[i]
             xj, yj = polygon[j]
 
-            if ((yi > y) != (yj > y)):
+            if (yi > y) != (yj > y):
                 intersect_x = (
                     (xj - xi) * (y - yi) /
                     (yj - yi) + xi
@@ -37,34 +33,43 @@ class ZoneManager:
 
         return inside
 
-    def update_position(self, camera_id, track_id, center):
+    def update_position(
+        self, camera_id, track_id, center,
+        global_id=None, confidence=None, timestamp=None
+    ):
         if camera_id not in self.zones:
             return None
 
         zone = self.zones[camera_id]
         zone_id = zone["zone_id"]
 
-        inside = self.is_inside(
-            center, zone["polygon"]
-        )
+        inside = self.is_inside(center, zone["polygon"])
 
         key = (camera_id, track_id)
         previous = self.previous_state.get(key, False)
 
         self.previous_state[key] = inside
 
-        if not previous and inside:
-            return {
-                "event": "ENTRY",
-                "zone": zone_id,
-                "track_id": track_id
-            }
+        if previous == inside:
+            return None
 
-        elif previous and not inside:
-            return {
-                "event": "EXIT",
-                "zone": zone_id,
-                "track_id": track_id
-            }
+        event_type = "ENTRY" if inside else "EXIT"
 
-        return None
+        return {
+            "event": event_type,
+            "zone": zone_id,
+            "track_id": track_id,
+            "global_id": global_id,
+            "camera_id": camera_id,
+            "timestamp": timestamp or datetime.now(
+                timezone.utc
+            ).isoformat(),
+            "confidence": confidence
+        }
+
+    def remove_track(self, camera_id, track_id):
+        key = (camera_id, track_id)
+        return self.previous_state.pop(key, None) is not None
+
+    def get_track_state(self, camera_id, track_id):
+        return self.previous_state.get((camera_id, track_id))

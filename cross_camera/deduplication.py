@@ -1,34 +1,40 @@
 
 class CrossCameraDeduplicator:
+
     def __init__(self):
-        # Stores camera-specific IDs and their global IDs
         self.identity_map = {}
+        self.global_counter = 1
+
+    def generate_global_id(self):
+        global_id = f"PERSON_{self.global_counter:03d}"
+        self.global_counter += 1
+        return global_id
 
     def register_match(self, camera_id, track_id, global_id):
-        """
-        Connect a camera-specific track ID
-        to a common global person ID.
-        """
-        key = (camera_id, track_id)
-        self.identity_map[key] = global_id
+        if not camera_id or track_id is None or not global_id:
+            raise ValueError("Camera ID, Track ID and Global ID are required")
 
-    def get_global_id(self, camera_id, track_id):
-        """
-        Return the global ID if a match exists.
-        Otherwise create a camera-specific ID.
-        """
         key = (camera_id, track_id)
 
         if key in self.identity_map:
-            return self.identity_map[key]
+            if self.identity_map[key] != global_id:
+                raise ValueError(
+                    "This camera track is already assigned to another person"
+                )
+            return False
 
-        return f"{camera_id}_{track_id}"
+        self.identity_map[key] = global_id
+        return True
+
+    def get_global_id(self, camera_id, track_id):
+        key = (camera_id, track_id)
+
+        if key not in self.identity_map:
+            self.identity_map[key] = self.generate_global_id()
+
+        return self.identity_map[key]
 
     def is_duplicate(self, camera_id, track_id, global_id):
-        """
-        Check whether this observation is
-        already associated with a global person.
-        """
         key = (camera_id, track_id)
 
         if key in self.identity_map:
@@ -36,3 +42,15 @@ class CrossCameraDeduplicator:
 
         self.identity_map[key] = global_id
         return False
+
+    def remove_track(self, camera_id, track_id):
+        key = (camera_id, track_id)
+
+        if key in self.identity_map:
+            del self.identity_map[key]
+            return True
+
+        return False
+
+    def get_all_matches(self):
+        return dict(self.identity_map)
